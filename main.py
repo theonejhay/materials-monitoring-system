@@ -14,9 +14,9 @@ from materials_inventory import Ui_MainWindow
 DB_CONFIG = {
     "host":     "localhost",
     "port":     5432,
-    "dbname":   "materialsMonitoring",
+    "dbname":   "yourDBNAME",
     "user":     "postgres",
-    "password": "admin",
+    "password": "",
 }
 PERFORMED_BY = "Admin"
 
