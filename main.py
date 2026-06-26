@@ -2,6 +2,7 @@ import sys
 import os
 import csv
 import datetime
+from dotenv import load_dotenv
 
 import psycopg2
 import psycopg2.extras
@@ -9,14 +10,25 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 
 from materials_inventory import Ui_MainWindow
 
+load_dotenv()
+
 DB_CONFIG = {
-    "host":     "localhost",
-    "port":     5432,
-    "dbname":   "materialsMonitoring",
-    "user":     "postgres",
-    "password": "admin",
+    "host":     os.getenv("DB_HOST", "localhost"),
+    "port":     int(os.getenv("DB_PORT", 5432)),
+    "dbname":   os.getenv("DB_NAME", "materialsMonitoring"),
+    "user":     os.getenv("DB_USER", "postgres"),
+    "password": os.getenv("DB_PASSWORD", ""),
 }
-PERFORMED_BY = "Admin"
+PERFORMED_BY = os.getenv("APP_USER", "Admin")
+
+_REQUIRED_ENV = ["DB_HOST", "DB_NAME", "DB_USER", "DB_PASSWORD"]
+
+missing = [k for k in _REQUIRED_ENV if not os.getenv(k)]
+if missing:
+    raise EnvironmentError(
+        f"Missing required environment variables: {', '.join(missing)}\n"
+        f"Create a .env file or set them in your system environment."
+    )
 
 # STYLESHEET
 
@@ -898,22 +910,32 @@ class MainWindow(QtWidgets.QMainWindow):
             self._status(f"Load borrow records error: {e}")
 
     def _load_audit_logs(self):
+        HEADERS = ["Log ID", "Timestamp", "Action", "Module",
+                   "Asset Tag", "Performed By", "Details"]
         sql = """
-            SELECT id            AS "Log ID",
-                   TO_CHAR(timestamp_utc,'YYYY-MM-DD HH24:MI:SS') AS "Timestamp",
-                   action        AS "Action",
-                   module        AS "Module",
-                   COALESCE(asset_tag,'—') AS "Asset Tag",
-                   performed_by  AS "Performed By",
-                   details       AS "Details"
+            SELECT id                                              AS "Log ID",
+                   TO_CHAR(created_at,'YYYY-MM-DD HH24:MI:SS')   AS "Timestamp",
+                   action                                         AS "Action",
+                   module                                         AS "Module",
+                   COALESCE(asset_tag,'—')                        AS "Asset Tag",
+                   performed_by                                   AS "Performed By",
+                   details                                        AS "Details"
             FROM audit_logs
             ORDER BY id DESC
             LIMIT 500
         """
         try:
             rows = DB.execute(sql, fetch=True)
-            _fill_table(self.ui.tableLogs, rows)
+
+            tbl = self.ui.tableLogs
+            tbl.setColumnCount(len(HEADERS))
+            tbl.setHorizontalHeaderLabels(HEADERS)
+
+            _fill_table(tbl, rows)
+            self._status(f"{len(rows)} audit log(s) loaded.")
         except Exception as e:
+            # Temporarily make errors visible while debugging
+            self._warn(f"Audit log error: {e}")
             self._status(f"Load logs error: {e}")
 
     def _populate_device_combo(self):
@@ -1545,8 +1567,17 @@ class MainWindow(QtWidgets.QMainWindow):
         elif text == "Overdue":
             ui.cmbFilterStatus.setCurrentIndex(3)
             ui.tabMain.setCurrentIndex(3)
-        elif text in ("Device Summary", "Borrow History", "Audit Logs"):
+        elif text == "Device Summary":
             ui.tabMain.setCurrentIndex(4)
+            self._report_devices()
+
+        elif text == "Borrow History":
+            ui.tabMain.setCurrentIndex(3)
+            self._load_borrow_records()
+
+        elif text == "Audit Logs":
+            ui.tabMain.setCurrentIndex(4)
+            self._load_audit_logs()
         elif text == "Settings":
             self._show_settings()
 
