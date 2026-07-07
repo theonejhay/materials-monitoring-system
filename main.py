@@ -614,6 +614,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setStyleSheet(APP_STYLE)
 
         self._apply_modern_chrome()
+        self._inject_quantity_controls()
         self._connect_signals()
         self._init_dates()
         self._load_all()
@@ -771,6 +772,101 @@ class MainWindow(QtWidgets.QMainWindow):
                     "background: transparent; border: none;"
                 )
 
+    #  QUANTITY CONTROLS (dynamically injected — no Designer/.ui changes needed)
+
+    @staticmethod
+    def _add_form_field(layout, label_text, field_widget):
+        """Append a label+field row to whatever layout type the Designer used."""
+        if layout is None:
+            return
+        if isinstance(layout, QtWidgets.QFormLayout):
+            layout.addRow(label_text, field_widget)
+        elif isinstance(layout, QtWidgets.QGridLayout):
+            row = layout.rowCount()
+            if label_text:
+                layout.addWidget(QtWidgets.QLabel(label_text), row, 0)
+                layout.addWidget(field_widget, row, 1)
+            else:
+                layout.addWidget(field_widget, row, 0, 1, 2)
+        else:
+            row = QtWidgets.QHBoxLayout()
+            if label_text:
+                lbl = QtWidgets.QLabel(label_text)
+                lbl.setMinimumWidth(140)
+                lbl.setStyleSheet("font-size: 12px; font-weight: 500; color: #6B7280;")
+                row.addWidget(lbl)
+            row.addWidget(field_widget)
+            layout.addLayout(row)
+
+    def _spinbox_style(self):
+        return (
+            "QSpinBox { background-color: #FFFFFF; border: 1px solid #D1D5DB;"
+            "padding: 7px 10px; font-size: 13px; min-height: 22px; }"
+            "QSpinBox:focus { border-color: #3B5BDB; }"
+        )
+
+    @staticmethod
+    def _derive_status_after_qty_change(current_status, new_available):
+        """Keep the Available/Borrowed status in sync with stock levels.
+
+        Any device with at least 1 unit available should be borrowable, so
+        it should read 'Available' — not stuck on 'Borrowed' just because it
+        was fully checked out at some point in the past. Special statuses
+        that aren't stock-driven ('For Repair', 'Defective', 'Disposed',
+        'Reserved', etc.) are left untouched here.
+        """
+        if current_status not in ("Available", "Borrowed"):
+            return current_status
+        return "Available" if new_available > 0 else "Borrowed"
+
+    def _inject_quantity_controls(self):
+        """Adds a 'Quantity' field to the Add/Edit Device form, and a
+        'Quantity to Borrow' field + live availability label to the Borrow form.
+        Built at runtime so no changes to the Qt Designer .ui file are required.
+        """
+        ui = self.ui
+
+        # ── Add / Edit Device form ──
+        self.spinQuantity = QtWidgets.QSpinBox()
+        self.spinQuantity.setRange(1, 99999)
+        self.spinQuantity.setValue(1)
+        self.spinQuantity.setStyleSheet(self._spinbox_style())
+        device_form_layout = ui.inputCost.parentWidget().layout() if ui.inputCost.parentWidget() else None
+        self._add_form_field(device_form_layout, "Quantity", self.spinQuantity)
+
+        # ── Borrow form ──
+        self.spinBorrowQty = QtWidgets.QSpinBox()
+        self.spinBorrowQty.setRange(1, 1)
+        self.spinBorrowQty.setValue(1)
+        self.spinBorrowQty.setStyleSheet(self._spinbox_style())
+
+        self.lblAvailableQty = QtWidgets.QLabel("Available: —")
+        self.lblAvailableQty.setStyleSheet("font-size: 12px; color: #6B7280; font-weight: 500;")
+
+        borrow_form_layout = ui.cmbSelectDevice.parentWidget().layout() if ui.cmbSelectDevice.parentWidget() else None
+        self._add_form_field(borrow_form_layout, "Quantity to Borrow", self.spinBorrowQty)
+        self._add_form_field(borrow_form_layout, "", self.lblAvailableQty)
+
+        ui.cmbSelectDevice.currentIndexChanged.connect(self._update_borrow_qty_bounds)
+
+        self._device_available_qty = {}
+
+    def _update_borrow_qty_bounds(self):
+        ui = self.ui
+        idx = ui.cmbSelectDevice.currentIndex()
+        asset_tag = ui.cmbSelectDevice.itemData(idx)
+        avail = getattr(self, '_device_available_qty', {}).get(asset_tag, 0)
+        if not asset_tag or avail <= 0:
+            self.spinBorrowQty.setRange(1, 1)
+            self.spinBorrowQty.setValue(1)
+            self.spinBorrowQty.setEnabled(False)
+            self.lblAvailableQty.setText("Available: —")
+        else:
+            self.spinBorrowQty.setEnabled(True)
+            self.spinBorrowQty.setRange(1, avail)
+            self.spinBorrowQty.setValue(1)
+            self.lblAvailableQty.setText(f"Available: {avail}")
+
     #  SIGNALS
 
     def _connect_signals(self):
@@ -805,7 +901,14 @@ class MainWindow(QtWidgets.QMainWindow):
         ui.actionDeviceReport.triggered.connect(self._report_devices)
         ui.actionBorrowReport.triggered.connect(self._report_borrow)
         ui.actionOverdueReport.triggered.connect(self._report_overdue)
+
+        # ── Admin Panel ──
+        admin_menu = self.menuBar().addMenu("&Admin")
+        act_admin_panel = admin_menu.addAction("🛡  Admin Panel — Manage Devices")
+        act_admin_panel.triggered.connect(self._open_admin_panel)
         ui.actionAbout.triggered.connect(self._show_about)
+
+
 
     def _init_dates(self):
         today = QtCore.QDate.currentDate()
@@ -848,6 +951,8 @@ class MainWindow(QtWidgets.QMainWindow):
                    d.designation      AS "Designation",
                    d.physical_location AS "Location",
                    d.status           AS "Status",
+                   d.quantity           AS "Total Qty",
+                   d.available_quantity AS "Available Qty",
                    TO_CHAR(d.date_acquired,'YYYY-MM-DD') AS "Date Acquired",
                    cnd.name           AS "Condition"
             FROM devices d
@@ -884,6 +989,7 @@ class MainWindow(QtWidgets.QMainWindow):
             SELECT br.id                                        AS "Txn ID",
                    d.device_name                               AS "Device Name",
                    d.asset_tag                                 AS "Asset Tag",
+                   br.quantity_borrowed                        AS "Qty Borrowed",
                    br.borrower_name                            AS "Borrower Name",
                    br.borrower_designation                     AS "Designation",
                    dep.name                                    AS "Department",
@@ -905,7 +1011,7 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             rows = DB.execute(sql, params, fetch=True)
             _fill_table(self.ui.tableBorrowRecords, rows)
-            _colorize_status_col(self.ui.tableBorrowRecords, 11)
+            _colorize_status_col(self.ui.tableBorrowRecords, 12)
         except Exception as e:
             self._status(f"Load borrow records error: {e}")
 
@@ -941,15 +1047,21 @@ class MainWindow(QtWidgets.QMainWindow):
     def _populate_device_combo(self):
         try:
             rows = DB.execute(
-                "SELECT asset_tag, device_name FROM devices "
-                "WHERE status = 'Available' ORDER BY asset_tag",
+                "SELECT asset_tag, device_name, available_quantity FROM devices "
+                "WHERE COALESCE(available_quantity, 0) > 0 ORDER BY asset_tag",
                 fetch=True
             )
             cmb = self.ui.cmbSelectDevice
             cmb.clear()
             cmb.addItem("— Select available device —")
+            self._device_available_qty = {}
             for r in rows:
-                cmb.addItem(f"{r['asset_tag']} — {r['device_name']}", r['asset_tag'])
+                self._device_available_qty[r['asset_tag']] = r['available_quantity']
+                cmb.addItem(
+                    f"{r['asset_tag']} — {r['device_name']} (Available: {r['available_quantity']})",
+                    r['asset_tag']
+                )
+            self._update_borrow_qty_bounds()
         except Exception as e:
             self._status(f"Device combo error: {e}")
 
@@ -970,6 +1082,7 @@ class MainWindow(QtWidgets.QMainWindow):
         supplier    = ui.inputSupplier.text().strip()
         cost_txt    = ui.inputCost.text().strip() or "0"
         remarks     = ui.inputRemarks.toPlainText().strip()
+        quantity    = self.spinQuantity.value()
 
         if not asset_tag:
             return self._warn("Asset Tag / ID is required.")
@@ -983,27 +1096,31 @@ class MainWindow(QtWidgets.QMainWindow):
             cost = float(cost_txt.replace(",", ""))
         except ValueError:
             return self._warn("Acquisition Cost must be a number.")
+        if quantity < 1:
+            return self._warn("Quantity must be at least 1.")
 
         try:
             DB.execute("""
                 INSERT INTO devices
                     (asset_tag, device_name, classification_id, brand_model,
                      serial_number, purpose, designation, physical_location,
-                     date_acquired, supplier, acquisition_cost, condition_id, status)
+                     date_acquired, supplier, acquisition_cost, condition_id, status,
+                     quantity, available_quantity)
                 VALUES (
                     %s, %s,
                     (SELECT id FROM classification_types WHERE name = %s),
                     %s, %s, %s, %s, %s, %s, %s, %s,
                     (SELECT id FROM condition_types WHERE name = %s),
-                    'Available'
+                    'Available', %s, %s
                 )
             """, (asset_tag, device_name, classif, brand, serial,
-                  purpose, designation, location, date_acq, supplier, cost, condition))
+                  purpose, designation, location, date_acq, supplier, cost, condition,
+                  quantity, quantity))
             DB.execute("""
                 INSERT INTO audit_logs (action, module, asset_tag, performed_by, details)
                 VALUES ('ADD_DEVICE','Inventory',%s,%s,%s)
             """, (asset_tag, PERFORMED_BY,
-                  f"Added device '{device_name}' ({classif})."))
+                  f"Added device '{device_name}' ({classif}) — qty {quantity}."))
             self._info(f"Device '{asset_tag}' added to inventory.")
             self._clear_device_form()
             self._load_all()
@@ -1025,6 +1142,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ui.cmbClassification.setCurrentIndex(0)
         ui.cmbCondition.setCurrentIndex(0)
         ui.dateDateAcquired.setDate(QtCore.QDate.currentDate())
+        self.spinQuantity.setValue(1)
 
     def _edit_selected_device(self):
         row = self.ui.tableInventory.currentRow()
@@ -1063,6 +1181,7 @@ class MainWindow(QtWidgets.QMainWindow):
         ui.inputSupplier.setText(d["supplier"] or "")
         ui.inputCost.setText(str(d["acquisition_cost"] or "0.00"))
         ui.inputRemarks.setPlainText(d["remarks"] or "")
+        self.spinQuantity.setValue(int(d.get("quantity") or 1))
         try:
             ui.btnSaveDevice.clicked.disconnect()
         except TypeError:
@@ -1074,6 +1193,36 @@ class MainWindow(QtWidgets.QMainWindow):
     def _update_device(self, original_asset_tag):
         ui = self.ui
         try:
+            old_rows = DB.execute(
+                "SELECT quantity, available_quantity, status FROM devices WHERE asset_tag = %s",
+                (original_asset_tag,), fetch=True
+            )
+            if not old_rows:
+                return self._warn("Device not found.")
+            old_qty    = old_rows[0]["quantity"] or 1
+            old_avail  = old_rows[0]["available_quantity"]
+            old_avail  = old_qty if old_avail is None else old_avail
+            old_status = old_rows[0]["status"]
+            new_qty    = self.spinQuantity.value()
+
+            # Units currently out on loan = total - available. Preserve that
+            # count when the total quantity is edited, so borrowed units stay
+            # correctly tracked and can't be "returned" into thin air.
+            borrowed_out = max(0, old_qty - old_avail)
+            new_avail = max(0, new_qty - borrowed_out)
+
+            # A device with stock left should read as Available, not stay
+            # stuck on "Borrowed" just because it was fully checked out
+            # before its quantity was increased.
+            new_status = self._derive_status_after_qty_change(old_status, new_avail)
+
+            if new_qty < borrowed_out:
+                self._warn(
+                    f"Note: {borrowed_out} unit(s) of '{original_asset_tag}' are currently "
+                    f"borrowed, which is more than the new total quantity ({new_qty}). "
+                    f"Available quantity has been set to 0 until units are returned."
+                )
+
             DB.execute("""
                 UPDATE devices SET
                     asset_tag          = %s,
@@ -1088,7 +1237,10 @@ class MainWindow(QtWidgets.QMainWindow):
                     supplier           = %s,
                     acquisition_cost   = %s,
                     condition_id       = (SELECT id FROM condition_types WHERE name = %s),
-                    remarks            = %s
+                    remarks            = %s,
+                    quantity           = %s,
+                    available_quantity = %s,
+                    status              = %s
                 WHERE asset_tag = %s
             """, (
                 ui.inputAssetTag.text().strip(),
@@ -1104,6 +1256,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 float(ui.inputCost.text().strip().replace(",", "") or "0"),
                 ui.cmbCondition.currentText(),
                 ui.inputRemarks.toPlainText().strip(),
+                new_qty,
+                new_avail,
+                new_status,
                 original_asset_tag,
             ))
             DB.execute("""
@@ -1168,6 +1323,7 @@ class MainWindow(QtWidgets.QMainWindow):
         use_loc        = ui.inputUseLocation.text().strip()
         cmb_idx        = ui.cmbSelectDevice.currentIndex()
         asset_tag      = ui.cmbSelectDevice.itemData(cmb_idx)
+        qty_to_borrow  = self.spinBorrowQty.value()
 
         if not borrower_name:
             return self._warn("Borrower full name is required.")
@@ -1181,19 +1337,67 @@ class MainWindow(QtWidgets.QMainWindow):
             return self._warn("Borrow purpose is required.")
         if not use_loc:
             return self._warn("'Where to be Used' is required.")
+        if qty_to_borrow < 1:
+            return self._warn("Quantity to borrow must be at least 1.")
 
         try:
+            # Re-check live availability and reserve the units atomically —
+            # the WHERE guard prevents borrowing more than what's on hand.
+            reserved = DB.execute("""
+                UPDATE devices
+                SET available_quantity = available_quantity - %s,
+                    status = CASE WHEN (available_quantity - %s) <= 0
+                                  THEN 'Borrowed' ELSE status END
+                WHERE asset_tag = %s AND available_quantity >= %s
+            """, (qty_to_borrow, qty_to_borrow, asset_tag, qty_to_borrow))
+            if not reserved:
+                return self._warn(
+                    "Not enough units available to borrow that quantity. "
+                    "Someone may have just borrowed the remaining stock — refresh and try again."
+                )
+
             DB.callproc("sp_submit_borrow", (
                 asset_tag, borrower_name, borrower_desig, dept,
                 contact or None, date_borr, date_ret or None,
                 purpose, use_loc, PERFORMED_BY
             ))
-            self._info(f"Borrow request submitted for '{asset_tag}'.")
+
+            # Tag the transaction just created with how many units it covers.
+            txn_rows = DB.execute("""
+                SELECT br.id FROM borrow_records br
+                JOIN devices d ON d.id = br.device_id
+                WHERE d.asset_tag = %s AND br.borrower_name = %s
+                  AND br.date_borrowed = %s
+                ORDER BY br.id DESC LIMIT 1
+            """, (asset_tag, borrower_name, date_borr), fetch=True)
+            if txn_rows:
+                DB.execute(
+                    "UPDATE borrow_records SET quantity_borrowed = %s WHERE id = %s",
+                    (qty_to_borrow, txn_rows[0]["id"])
+                )
+
+            DB.execute("""
+                INSERT INTO audit_logs (action, module, asset_tag, performed_by, details)
+                VALUES ('BORROW_DEVICE','Borrowing',%s,%s,%s)
+            """, (asset_tag, PERFORMED_BY,
+                  f"Borrowed {qty_to_borrow} unit(s) to {borrower_name}."))
+
+            self._info(f"Borrow request submitted for '{asset_tag}' ({qty_to_borrow} unit(s)).")
             self._clear_borrow_form()
             self._load_all()
             ui.tabMain.setCurrentIndex(3)
         except Exception as e:
             DB.rollback()
+            # Best-effort: put the reserved units back if the proc/insert failed.
+            try:
+                DB.execute("""
+                    UPDATE devices
+                    SET available_quantity = LEAST(available_quantity + %s, quantity),
+                        status = CASE WHEN available_quantity + %s > 0 THEN 'Available' ELSE status END
+                    WHERE asset_tag = %s
+                """, (qty_to_borrow, qty_to_borrow, asset_tag))
+            except Exception:
+                DB.rollback()
             self._warn(f"Borrow submission failed: {e}")
 
     def _clear_borrow_form(self):
@@ -1207,6 +1411,7 @@ class MainWindow(QtWidgets.QMainWindow):
         today = QtCore.QDate.currentDate()
         ui.dateBorrowed.setDate(today)
         ui.dateExpectedReturn.setDate(today.addDays(7))
+        self._update_borrow_qty_bounds()
 
     #  RETURN DIALOG
 
@@ -1216,6 +1421,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 SELECT br.id                                         AS txn_id,
                        d.asset_tag                                   AS asset_tag,
                        d.device_name                                 AS device_name,
+                       br.quantity_borrowed                          AS quantity_borrowed,
                        br.borrower_name                              AS borrower_name,
                        br.borrower_designation                       AS designation,
                        dep.name                                      AS department,
@@ -1259,7 +1465,7 @@ class MainWindow(QtWidgets.QMainWindow):
         layout.addWidget(_divider())
 
         # Borrowed records table
-        cols = ["Txn #", "Asset Tag", "Device Name", "Borrower",
+        cols = ["Txn #", "Asset Tag", "Qty", "Device Name", "Borrower",
                 "Designation", "Department", "Borrowed", "Expected Return", "Status"]
         tbl = QtWidgets.QTableWidget(len(records), len(cols))
         tbl.setHorizontalHeaderLabels(cols)
@@ -1283,7 +1489,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         for r, rec in enumerate(records):
             values = [
-                str(rec["txn_id"]), rec["asset_tag"], rec["device_name"],
+                str(rec["txn_id"]), rec["asset_tag"], str(rec["quantity_borrowed"] or 1),
+                rec["device_name"],
                 rec["borrower_name"], rec["designation"], rec["department"],
                 rec["date_borrowed"] or "", rec["expected_return"] or "",
                 rec["status"],
@@ -1291,7 +1498,7 @@ class MainWindow(QtWidgets.QMainWindow):
             for c, val in enumerate(values):
                 item = QtWidgets.QTableWidgetItem(val)
                 item.setFlags(item.flags() & ~QtCore.Qt.ItemIsEditable)
-                if c == 8:  # status col
+                if c == 9:  # status col
                     bg, fg = STATUS_COLORS.get(val, ("#F3F4F6", "#374151"))
                     item.setBackground(QtGui.QColor(bg))
                     item.setForeground(QtGui.QColor(fg))
@@ -1343,6 +1550,21 @@ class MainWindow(QtWidgets.QMainWindow):
         r_date.addWidget(lbl_rd)
         r_date.addWidget(date_returned)
         right.addLayout(r_date)
+
+        # Quantity returned row
+        r_qty = QtWidgets.QHBoxLayout()
+        lbl_qty = QtWidgets.QLabel("Quantity returned")
+        lbl_qty.setStyleSheet("font-size: 12px; font-weight: 500; color: #6B7280; min-width: 110px;")
+        spin_qty_returned = QtWidgets.QSpinBox()
+        spin_qty_returned.setRange(1, 1)
+        spin_qty_returned.setValue(1)
+        spin_qty_returned.setStyleSheet(
+            "QSpinBox { background: #FFFFFF; border: 1px solid #D1D5DB;"
+            "padding: 7px 10px; font-size: 13px; }"
+        )
+        r_qty.addWidget(lbl_qty)
+        r_qty.addWidget(spin_qty_returned)
+        right.addLayout(r_qty)
 
         # Condition row
         r_cond = QtWidgets.QHBoxLayout()
@@ -1405,9 +1627,10 @@ class MainWindow(QtWidgets.QMainWindow):
         layout.addLayout(btn_bar)
 
         # State
-        selected_txn_id    = [None]
-        selected_asset_tag = [None]
-        selected_condition = [None]
+        selected_txn_id       = [None]
+        selected_asset_tag    = [None]
+        selected_condition    = [None]
+        selected_qty_borrowed = [1]
 
         def on_row_selected():
             if not tbl.selectedItems():
@@ -1416,12 +1639,15 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             r_idx = tbl.currentRow()
             rec = records[r_idx]
-            selected_txn_id[0]    = rec["txn_id"]
-            selected_asset_tag[0] = rec["asset_tag"]
-            selected_condition[0] = rec["condition"]
+            selected_txn_id[0]       = rec["txn_id"]
+            selected_asset_tag[0]    = rec["asset_tag"]
+            selected_condition[0]    = rec["condition"]
+            selected_qty_borrowed[0] = rec["quantity_borrowed"] or 1
             idx = cmb_condition.findText(rec["condition"])
             if idx >= 0:
                 cmb_condition.setCurrentIndex(idx)
+            spin_qty_returned.setRange(1, selected_qty_borrowed[0])
+            spin_qty_returned.setValue(selected_qty_borrowed[0])
             overdue_html = ""
             if rec["status"] == "Overdue":
                 overdue_html = (
@@ -1431,6 +1657,7 @@ class MainWindow(QtWidgets.QMainWindow):
             lbl_summary.setText(
                 f"<b>Txn #:</b> {rec['txn_id']}<br>"
                 f"<b>Device:</b> {rec['device_name']} ({rec['asset_tag']})<br>"
+                f"<b>Qty Borrowed:</b> {selected_qty_borrowed[0]}<br>"
                 f"<b>Borrower:</b> {rec['borrower_name']}<br>"
                 f"<b>Dept:</b> {rec['department']} — {rec['designation']}<br>"
                 f"<b>Borrowed:</b> {rec['date_borrowed']}<br>"
@@ -1443,19 +1670,31 @@ class MainWindow(QtWidgets.QMainWindow):
         tbl.itemSelectionChanged.connect(on_row_selected)
 
         def on_confirm():
-            txn_id    = selected_txn_id[0]
-            asset_tag = selected_asset_tag[0]
-            new_cond  = cmb_condition.currentText()
-            notes     = txt_notes.toPlainText().strip()
-            ret_date  = date_returned.date().toString("yyyy-MM-dd")
+            txn_id       = selected_txn_id[0]
+            asset_tag    = selected_asset_tag[0]
+            new_cond     = cmb_condition.currentText()
+            notes        = txt_notes.toPlainText().strip()
+            ret_date     = date_returned.date().toString("yyyy-MM-dd")
+            qty_returned = spin_qty_returned.value()
+            qty_borrowed = selected_qty_borrowed[0]
             if txn_id is None:
                 return
+            partial_note = ""
+            if qty_returned < qty_borrowed:
+                partial_note = (
+                    f"\n\nNote: only {qty_returned} of {qty_borrowed} unit(s) are being "
+                    f"marked returned. The transaction will be closed as Returned; track the "
+                    f"remaining {qty_borrowed - qty_returned} unit(s) separately if they are "
+                    f"still out."
+                )
             reply = QtWidgets.QMessageBox.question(
                 dlg, "Confirm Return",
                 f"Mark Transaction #{txn_id} ({asset_tag}) as Returned?\n\n"
                 f"Return Date  : {ret_date}\n"
+                f"Qty Returned : {qty_returned} of {qty_borrowed}\n"
                 f"Condition    : {new_cond}"
-                + (f"\nNotes        : {notes}" if notes else ""),
+                + (f"\nNotes        : {notes}" if notes else "")
+                + partial_note,
                 QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No
             )
             if reply != QtWidgets.QMessageBox.Yes:
@@ -1466,6 +1705,16 @@ class MainWindow(QtWidgets.QMainWindow):
                     "UPDATE borrow_records SET actual_return_date = %s WHERE id = %s",
                     (ret_date, txn_id)
                 )
+
+                # Restock the returned units, capped at the device's total quantity.
+                DB.execute("""
+                    UPDATE devices
+                    SET available_quantity = LEAST(available_quantity + %s, quantity),
+                        status = CASE WHEN available_quantity + %s > 0
+                                      THEN 'Available' ELSE status END
+                    WHERE asset_tag = %s
+                """, (qty_returned, qty_returned, asset_tag))
+
                 if new_cond != selected_condition[0]:
                     DB.execute(
                         "UPDATE devices SET condition_id = "
@@ -1480,12 +1729,18 @@ class MainWindow(QtWidgets.QMainWindow):
                         VALUES ('RETURN_NOTE','Borrowing',%s,%s,%s)
                     """, (asset_tag, PERFORMED_BY,
                           f"Return note for Txn #{txn_id}: {notes}"))
+                DB.execute("""
+                    INSERT INTO audit_logs
+                        (action, module, asset_tag, performed_by, details)
+                    VALUES ('RETURN_DEVICE','Borrowing',%s,%s,%s)
+                """, (asset_tag, PERFORMED_BY,
+                      f"Returned {qty_returned} unit(s) for Txn #{txn_id}."))
                 dlg.accept()
                 self._load_all()
                 QtWidgets.QMessageBox.information(
                     self, "Returned",
                     f"Transaction #{txn_id} — {asset_tag} marked as Returned.\n"
-                    f"Condition recorded: {new_cond}."
+                    f"{qty_returned} unit(s) restocked. Condition recorded: {new_cond}."
                 )
             except Exception as e:
                 DB.rollback()
@@ -1500,7 +1755,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if row < 0:
             self._open_return_dialog()
             return
-        status_item = self.ui.tableBorrowRecords.item(row, 11)
+        status_item = self.ui.tableBorrowRecords.item(row, 12)
         if status_item and status_item.text() == "Returned":
             return self._warn("This record is already marked as Returned.")
         self._open_return_dialog()
@@ -1515,7 +1770,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._load_inventory(search=term)
         sql = """
             SELECT br.id AS "Txn ID", d.device_name AS "Device Name",
-                   d.asset_tag AS "Asset Tag", br.borrower_name AS "Borrower Name",
+                   d.asset_tag AS "Asset Tag", br.quantity_borrowed AS "Qty Borrowed",
+                   br.borrower_name AS "Borrower Name",
                    br.borrower_designation AS "Designation", dep.name AS "Department",
                    TO_CHAR(br.date_borrowed,'YYYY-MM-DD') AS "Date Borrowed",
                    TO_CHAR(br.expected_return_date,'YYYY-MM-DD') AS "Expected Return",
@@ -1534,7 +1790,7 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             rows = DB.execute(sql, (like, like, like), fetch=True)
             _fill_table(self.ui.tableBorrowRecords, rows)
-            _colorize_status_col(self.ui.tableBorrowRecords, 11)
+            _colorize_status_col(self.ui.tableBorrowRecords, 12)
         except Exception as e:
             self._status(f"Search error: {e}")
 
@@ -1595,6 +1851,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 SELECT d.asset_tag, d.device_name, ct.name AS classification,
                        d.brand_model, d.serial_number, d.purpose, d.designation,
                        d.physical_location, d.status,
+                       d.quantity, d.available_quantity,
                        TO_CHAR(d.date_acquired,'YYYY-MM-DD') AS date_acquired,
                        cnd.name AS condition, d.supplier, d.acquisition_cost, d.remarks
                 FROM devices d
@@ -1632,9 +1889,11 @@ class MainWindow(QtWidgets.QMainWindow):
     def _report_devices(self):
         try:
             rows = DB.execute("""
-                SELECT ct.name AS "Classification", COUNT(*) AS "Count",
-                       SUM(CASE WHEN d.status='Available' THEN 1 ELSE 0 END) AS "Available",
-                       SUM(CASE WHEN d.status='Borrowed'  THEN 1 ELSE 0 END) AS "Borrowed",
+                SELECT ct.name AS "Classification",
+                       COUNT(*) AS "Item Records",
+                       SUM(d.quantity) AS "Total Units",
+                       SUM(d.available_quantity) AS "Available Units",
+                       SUM(d.quantity - d.available_quantity) AS "Borrowed Units",
                        ROUND(SUM(d.acquisition_cost),2) AS "Total Cost (PHP)"
                 FROM devices d
                 JOIN classification_types ct ON ct.id = d.classification_id
@@ -1650,6 +1909,7 @@ class MainWindow(QtWidgets.QMainWindow):
             rows = DB.execute("""
                 SELECT dep.name AS "Department",
                        COUNT(*) AS "Total Borrows",
+                       SUM(br.quantity_borrowed) AS "Total Units Borrowed",
                        SUM(CASE WHEN br.status='Borrowed'  THEN 1 ELSE 0 END) AS "Active",
                        SUM(CASE WHEN br.status='Returned'  THEN 1 ELSE 0 END) AS "Returned",
                        SUM(CASE WHEN br.status='Overdue'   THEN 1 ELSE 0 END) AS "Overdue"
@@ -1666,6 +1926,7 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             rows = DB.execute("""
                 SELECT br.id AS "Txn ID", d.asset_tag AS "Asset Tag",
+                       br.quantity_borrowed AS "Qty",
                        d.device_name AS "Device Name", br.borrower_name AS "Borrower",
                        dep.name AS "Department",
                        TO_CHAR(br.date_borrowed,'YYYY-MM-DD') AS "Date Borrowed",
@@ -1786,6 +2047,461 @@ class MainWindow(QtWidgets.QMainWindow):
             "IT Department — Asset Management<br><br>"
             "Built with PyQt5 + PostgreSQL"
         )
+
+    # ──────────────────────────────────────────────────────────────────────────
+    # ADMIN PANEL — DEVICE DELETION
+    #
+    # HOW TO INTEGRATE THIS INTO YOUR EXISTING FILE:
+    #
+    # 1. Add a way to open the panel. Easiest options (pick one):
+    #
+    #    a) Menu action — in Qt Designer add a QAction named `actionAdminPanel`
+    #       under your Tools/Admin menu, then in `_connect_signals` add:
+    #           ui.actionAdminPanel.triggered.connect(self._open_admin_panel)
+    #
+    #    b) No Designer changes needed — add this line inside `_connect_signals`
+    #       to inject a menu action at runtime instead:
+    #           admin_menu = self.menuBar().addMenu("&Admin")
+    #           act_admin_panel = admin_menu.addAction("🛡  Admin Panel — Manage Devices")
+    #           act_admin_panel.triggered.connect(self._open_admin_panel)
+    #
+    #    c) Tree navigation — if you have a "Settings" or "Admin" node in
+    #       treeNavigation, add an `elif text == "Admin Panel":` branch in
+    #       `_nav_clicked` that calls `self._open_admin_panel()`.
+    #
+    # 2. Paste the two methods below (`_open_admin_panel` and
+    #    `_delete_devices_bulk`) anywhere inside the `MainWindow` class,
+    #    e.g. right after `_delete_selected_device`.
+    #
+    # No new DB tables/columns are required — it reuses `devices`,
+    # `borrow_records`, and `audit_logs` exactly as your existing code does.
+    # ──────────────────────────────────────────────────────────────────────────
+
+    def _open_admin_panel(self):
+        """Safe entry point — catches any unexpected error so the whole app
+        doesn't crash, and shows it in a dialog instead."""
+        try:
+            self._open_admin_panel_impl()
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self._warn(f"Admin Panel failed to open:\n\n{e}")
+
+    def _open_admin_panel_impl(self):
+        """Admin panel: view all devices, edit quantity, and bulk-delete selected ones."""
+        try:
+            rows = DB.execute("""
+                SELECT d.asset_tag        AS "Asset Tag",
+                       d.device_name      AS "Device Name",
+                       ct.name            AS "Classification",
+                       d.brand_model      AS "Brand / Model",
+                       d.status           AS "Status",
+                       cnd.name           AS "Condition",
+                       d.quantity           AS "Total Qty",
+                       d.available_quantity AS "Available Qty"
+                FROM devices d
+                JOIN classification_types ct  ON ct.id = d.classification_id
+                JOIN condition_types      cnd ON cnd.id = d.condition_id
+                ORDER BY d.asset_tag
+            """, fetch=True)
+        except Exception as e:
+            return self._warn(f"Could not load devices: {e}")
+
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Admin Panel — Manage Devices")
+        dlg.setMinimumSize(1080, 620)
+        dlg.setStyleSheet(
+            "QDialog { background-color: #F7F8FA; }"
+            "QLabel { background: transparent; }"
+        )
+
+        layout = QtWidgets.QVBoxLayout(dlg)
+        layout.setSpacing(14)
+        layout.setContentsMargins(20, 20, 20, 20)
+
+        hdr = QtWidgets.QLabel("🛡  Admin Panel — Device Management")
+        hdr.setStyleSheet("font-size: 17px; font-weight: 700; color: #111827;")
+        layout.addWidget(hdr)
+
+        hint = QtWidgets.QLabel(
+            "Select one or more devices below to delete them, or select exactly "
+            "one device and click 'Edit Quantity' to change its total stock. "
+            "Devices currently marked 'Borrowed' cannot be deleted."
+        )
+        hint.setStyleSheet("font-size: 12px; color: #6B7280;")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        layout.addWidget(_divider())
+
+        # Search bar
+        search_row = QtWidgets.QHBoxLayout()
+        search_box = QtWidgets.QLineEdit()
+        search_box.setPlaceholderText("🔍  Filter by asset tag, name, classification…")
+        search_box.setStyleSheet(
+            "QLineEdit { background-color: #FFFFFF; border: 1px solid #D1D5DB;"
+            "padding: 8px 14px; font-size: 13px; color: #1A1D23; }"
+            "QLineEdit:focus { border-color: #3B5BDB; }"
+        )
+        search_row.addWidget(search_box)
+        layout.addLayout(search_row)
+
+        # Table with checkboxes
+        cols = ["", "Asset Tag", "Device Name", "Classification",
+                "Brand / Model", "Status", "Condition", "Total Qty", "Available Qty"]
+        tbl = QtWidgets.QTableWidget(len(rows), len(cols))
+        tbl.setHorizontalHeaderLabels(cols)
+        tbl.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        tbl.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        tbl.setAlternatingRowColors(True)
+        tbl.setShowGrid(False)
+        tbl.verticalHeader().setVisible(False)
+        tbl.horizontalHeader().setHighlightSections(False)
+        tbl.setStyleSheet(
+            "QTableWidget { background:#FFFFFF; border: 1px solid #E5E7EB;"
+            "alternate-background-color: #F9FAFB;"
+            "selection-background-color: #EEF2FF; outline: none; }"
+            "QTableWidget::item { padding: 9px 12px; border-bottom: 1px solid #F3F4F6; color: #374151; }"
+            "QTableWidget::item:selected { background-color: #EEF2FF; color: #1A1D23; }"
+            "QHeaderView::section { background-color: #F9FAFB; color: #6B7280; font-weight: 600;"
+            "font-size: 11px; padding: 10px 12px; border: none; border-bottom: 1px solid #E5E7EB; }"
+        )
+        tbl.verticalHeader().setDefaultSectionSize(42)
+        tbl.setColumnWidth(0, 36)
+
+        checkboxes = []  # parallel list of (QCheckBox, record) per row
+
+        def update_count():
+            checked = [rec for cb, rec in checkboxes if cb.isChecked()]
+            n = len(checked)
+            sel_count_lbl.setText(f"{n} selected")
+            btn_delete.setEnabled(n > 0)
+            btn_edit_qty.setEnabled(n == 1)
+
+        def populate(filter_text=""):
+            tbl.setRowCount(0)  # detach/delete old cell widgets first
+            checkboxes.clear()
+            filt = (filter_text or "").lower().strip()
+            visible_rows = [
+                r for r in rows
+                if not filt or filt in r["Asset Tag"].lower()
+                   or filt in r["Device Name"].lower()
+                   or filt in (r["Classification"] or "").lower()
+                   or filt in (r["Brand / Model"] or "").lower()
+            ]
+            tbl.setRowCount(len(visible_rows))
+            for r, rec in enumerate(visible_rows):
+                cb = QtWidgets.QCheckBox()
+                cb.stateChanged.connect(update_count)
+                cb_holder = QtWidgets.QWidget()
+                cb_layout = QtWidgets.QHBoxLayout(cb_holder)
+                cb_layout.addWidget(cb)
+                cb_layout.setAlignment(QtCore.Qt.AlignCenter)
+                cb_layout.setContentsMargins(0, 0, 0, 0)
+                tbl.setCellWidget(r, 0, cb_holder)
+                checkboxes.append((cb, rec))
+
+                values = [rec["Asset Tag"], rec["Device Name"], rec["Classification"],
+                          rec["Brand / Model"] or "", rec["Status"], rec["Condition"],
+                          str(rec["Total Qty"] if rec["Total Qty"] is not None else ""),
+                          str(rec["Available Qty"] if rec["Available Qty"] is not None else "")]
+                for c, val in enumerate(values, start=1):
+                    item = QtWidgets.QTableWidgetItem(str(val))
+                    item.setFlags(item.flags() & ~QtCore.Qt.ItemIsEditable)
+                    if c == 5:  # Status column
+                        bg, fg = STATUS_COLORS.get(val, ("#F3F4F6", "#374151"))
+                        item.setBackground(QtGui.QColor(bg))
+                        item.setForeground(QtGui.QColor(fg))
+                        f = item.font();
+                        f.setBold(True);
+                        item.setFont(f)
+                    tbl.setItem(r, c, item)
+
+            tbl.resizeColumnsToContents()
+            tbl.horizontalHeader().setStretchLastSection(True)
+            tbl.setColumnWidth(0, 36)
+            update_count()
+
+        layout.addWidget(tbl)
+
+        # Selection toolbar
+        sel_row = QtWidgets.QHBoxLayout()
+        btn_select_all = QtWidgets.QPushButton("Select All")
+        btn_select_none = QtWidgets.QPushButton("Clear Selection")
+        for b in (btn_select_all, btn_select_none):
+            b.setStyleSheet(
+                "QPushButton { background:#FFFFFF; color:#374151; border:1px solid #D1D5DB;"
+                "padding:7px 14px; font-size:12px; font-weight:500; }"
+                "QPushButton:hover { background:#F9FAFB; border-color:#9CA3AF; }"
+            )
+        btn_select_all.clicked.connect(lambda: [cb.setChecked(True) for cb, _ in checkboxes])
+        btn_select_none.clicked.connect(lambda: [cb.setChecked(False) for cb, _ in checkboxes])
+        sel_row.addWidget(btn_select_all)
+        sel_row.addWidget(btn_select_none)
+        sel_row.addStretch()
+
+        sel_count_lbl = QtWidgets.QLabel("0 selected")
+        sel_count_lbl.setStyleSheet("font-size: 12px; color: #6B7280; font-weight: 500;")
+        sel_row.addWidget(sel_count_lbl)
+        layout.addLayout(sel_row)
+
+        layout.addWidget(_divider())
+
+        # NOTE: btn_delete/btn_edit_qty are created further below in this method
+        # (button bar section). Since `populate`/`update_count` are nested
+        # functions, they can reference those buttons once they exist in the
+        # same enclosing scope — Python resolves it at call time, not
+        # definition time. `populate()` is only actually invoked at the bottom
+        # of this method (after the buttons are defined), so this works
+        # safely. Do not call populate() before the buttons are created.
+        search_box.textChanged.connect(populate)
+
+        # Button bar
+        btn_bar = QtWidgets.QHBoxLayout()
+        btn_close = QtWidgets.QPushButton("Close")
+        btn_close.setStyleSheet(
+            "QPushButton { background:#FFFFFF; color:#374151; border:1px solid #D1D5DB;"
+            "padding:9px 20px; font-size:13px; font-weight:500; }"
+            "QPushButton:hover { background:#F9FAFB; border-color:#9CA3AF; }"
+        )
+        btn_edit_qty = QtWidgets.QPushButton("✎  Edit Quantity")
+        btn_edit_qty.setEnabled(False)
+        btn_edit_qty.setStyleSheet(
+            "QPushButton { background:#3B5BDB; color:#fff; border:none;"
+            "padding:9px 22px; font-size:13px; font-weight:600; }"
+            "QPushButton:hover { background:#3451C7; }"
+            "QPushButton:disabled { background:#D1D5DB; color:#9CA3AF; }"
+        )
+        btn_delete = QtWidgets.QPushButton("🗑  Delete Selected")
+        btn_delete.setEnabled(False)
+        btn_delete.setStyleSheet(
+            "QPushButton { background:#DC2626; color:#fff; border:none;"
+            "padding:9px 22px; font-size:13px; font-weight:600; }"
+            "QPushButton:hover { background:#B91C1C; }"
+            "QPushButton:disabled { background:#D1D5DB; color:#9CA3AF; }"
+        )
+        btn_bar.addStretch()
+        btn_bar.addWidget(btn_close)
+        btn_bar.addSpacing(8)
+        btn_bar.addWidget(btn_edit_qty)
+        btn_bar.addSpacing(8)
+        btn_bar.addWidget(btn_delete)
+        layout.addLayout(btn_bar)
+
+        def refresh_after_change():
+            """Re-fetch device rows from the DB and repopulate the table in place,
+            preserving the current search filter."""
+            nonlocal rows
+            try:
+                rows = DB.execute("""
+                    SELECT d.asset_tag        AS "Asset Tag",
+                           d.device_name      AS "Device Name",
+                           ct.name            AS "Classification",
+                           d.brand_model      AS "Brand / Model",
+                           d.status           AS "Status",
+                           cnd.name           AS "Condition",
+                           d.quantity           AS "Total Qty",
+                           d.available_quantity AS "Available Qty"
+                    FROM devices d
+                    JOIN classification_types ct  ON ct.id = d.classification_id
+                    JOIN condition_types      cnd ON cnd.id = d.condition_id
+                    ORDER BY d.asset_tag
+                """, fetch=True)
+            except Exception as e:
+                self._warn(f"Could not refresh device list: {e}")
+                return
+            populate(search_box.text())
+
+        def on_edit_qty():
+            selected = [rec for cb, rec in checkboxes if cb.isChecked()]
+            if len(selected) != 1:
+                return self._warn("Select exactly one device to edit its quantity.")
+            rec = selected[0]
+            asset_tag = rec["Asset Tag"]
+
+            try:
+                fresh = DB.execute(
+                    "SELECT quantity, available_quantity, status FROM devices WHERE asset_tag = %s",
+                    (asset_tag,), fetch=True
+                )
+            except Exception as e:
+                return self._warn(f"Could not load current quantity: {e}")
+            if not fresh:
+                return self._warn("Device not found — it may have been deleted.")
+
+            current_qty    = fresh[0]["quantity"] or 1
+            current_avail  = fresh[0]["available_quantity"]
+            current_avail  = current_qty if current_avail is None else current_avail
+            current_status = fresh[0]["status"]
+            borrowed_out   = max(0, current_qty - current_avail)
+
+            qty_dlg = QtWidgets.QDialog(dlg)
+            qty_dlg.setWindowTitle("Edit Quantity")
+            qty_dlg.setMinimumWidth(420)
+            qty_dlg.setStyleSheet("QDialog { background-color: #F7F8FA; }")
+            qv = QtWidgets.QVBoxLayout(qty_dlg)
+            qv.setContentsMargins(20, 20, 20, 20)
+            qv.setSpacing(12)
+
+            title_lbl = QtWidgets.QLabel(f"Edit Quantity — {asset_tag}")
+            title_lbl.setStyleSheet("font-size: 15px; font-weight: 700; color: #111827;")
+            qv.addWidget(title_lbl)
+
+            info_lbl = QtWidgets.QLabel(
+                f"{rec['Device Name']}<br>"
+                f"Current total: <b>{current_qty}</b> &nbsp;·&nbsp; "
+                f"Available: <b>{current_avail}</b> &nbsp;·&nbsp; "
+                f"Currently borrowed: <b>{borrowed_out}</b>"
+            )
+            info_lbl.setStyleSheet("font-size: 12px; color: #6B7280;")
+            info_lbl.setWordWrap(True)
+            qv.addWidget(info_lbl)
+            qv.addWidget(_divider())
+
+            row_form = QtWidgets.QHBoxLayout()
+            lbl_new = QtWidgets.QLabel("New total quantity")
+            lbl_new.setStyleSheet("font-size: 12px; font-weight: 500; color: #6B7280; min-width: 130px;")
+            spin_new_qty = QtWidgets.QSpinBox()
+            spin_new_qty.setRange(0, 99999)
+            spin_new_qty.setValue(current_qty)
+            spin_new_qty.setStyleSheet(self._spinbox_style())
+            row_form.addWidget(lbl_new)
+            row_form.addWidget(spin_new_qty)
+            qv.addLayout(row_form)
+
+            warn_lbl = QtWidgets.QLabel("")
+            warn_lbl.setStyleSheet("font-size: 11px; color: #DC2626;")
+            warn_lbl.setWordWrap(True)
+            qv.addWidget(warn_lbl)
+
+            def on_new_qty_changed(val):
+                if val < borrowed_out:
+                    warn_lbl.setText(
+                        f"⚠ {borrowed_out} unit(s) are currently borrowed. Available "
+                        f"quantity will be set to 0 until units are returned."
+                    )
+                else:
+                    warn_lbl.setText(
+                        f"Available quantity will become {val - borrowed_out}."
+                    )
+
+            spin_new_qty.valueChanged.connect(on_new_qty_changed)
+            on_new_qty_changed(current_qty)
+
+            btn_row = QtWidgets.QHBoxLayout()
+            btn_row.addStretch()
+            btn_cancel_qty = QtWidgets.QPushButton("Cancel")
+            btn_cancel_qty.setStyleSheet(
+                "QPushButton { background:#FFFFFF; color:#374151; border:1px solid #D1D5DB;"
+                "padding:8px 18px; font-size:13px; font-weight:500; }"
+                "QPushButton:hover { background:#F9FAFB; border-color:#9CA3AF; }"
+            )
+            btn_save_qty = QtWidgets.QPushButton("Save")
+            btn_save_qty.setStyleSheet(
+                "QPushButton { background:#3B5BDB; color:#fff; border:none;"
+                "padding:8px 20px; font-size:13px; font-weight:600; }"
+                "QPushButton:hover { background:#3451C7; }"
+            )
+            btn_row.addWidget(btn_cancel_qty)
+            btn_row.addSpacing(8)
+            btn_row.addWidget(btn_save_qty)
+            qv.addLayout(btn_row)
+
+            def on_save_qty():
+                new_qty = spin_new_qty.value()
+                new_avail = max(0, new_qty - borrowed_out)
+                # A device with stock left should read as Available, not stay
+                # stuck on "Borrowed" just because it was fully checked out
+                # before its quantity was increased here.
+                new_status = self._derive_status_after_qty_change(current_status, new_avail)
+                try:
+                    DB.execute(
+                        "UPDATE devices SET quantity = %s, available_quantity = %s, "
+                        "status = %s WHERE asset_tag = %s",
+                        (new_qty, new_avail, new_status, asset_tag)
+                    )
+                    DB.execute("""
+                        INSERT INTO audit_logs (action, module, asset_tag, performed_by, details)
+                        VALUES ('EDIT_QUANTITY','Admin Panel',%s,%s,%s)
+                    """, (asset_tag, PERFORMED_BY,
+                          f"Quantity changed from {current_qty} to {new_qty} via admin panel "
+                          f"(available set to {new_avail}, status set to '{new_status}')."))
+                except Exception as e:
+                    DB.rollback()
+                    qty_dlg.reject()
+                    return self._warn(f"Failed to update quantity: {e}")
+                qty_dlg.accept()
+                self._info(f"Quantity for '{asset_tag}' updated to {new_qty}.")
+                refresh_after_change()
+                self._load_all()
+
+            btn_save_qty.clicked.connect(on_save_qty)
+            btn_cancel_qty.clicked.connect(qty_dlg.reject)
+            qty_dlg.exec_()
+
+        def on_delete():
+            selected = [rec for cb, rec in checkboxes if cb.isChecked()]
+            if not selected:
+                return
+            borrowed = [r for r in selected if r["Status"] == "Borrowed"]
+            if borrowed:
+                tags = ", ".join(r["Asset Tag"] for r in borrowed)
+                return self._warn(
+                    f"Cannot delete devices that are currently borrowed: {tags}\n"
+                    f"Return them first, then try again."
+                )
+
+            tags_preview = "\n".join(f"  • {r['Asset Tag']} — {r['Device Name']}" for r in selected[:15])
+            more = f"\n  …and {len(selected) - 15} more" if len(selected) > 15 else ""
+            reply = QtWidgets.QMessageBox.question(
+                dlg, "Confirm Bulk Delete",
+                f"Permanently delete {len(selected)} device(s)?\nThis cannot be undone.\n\n"
+                f"{tags_preview}{more}",
+                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No
+            )
+            if reply != QtWidgets.QMessageBox.Yes:
+                return
+
+            deleted, failed = self._delete_devices_bulk([r["Asset Tag"] for r in selected])
+
+            if deleted:
+                self._info(f"Deleted {len(deleted)} device(s).")
+            if failed:
+                self._warn(
+                    "Some devices could not be deleted:\n" +
+                    "\n".join(f"  • {tag}: {err}" for tag, err in failed)
+                )
+
+            dlg.accept()
+            self._load_all()
+
+        btn_edit_qty.clicked.connect(on_edit_qty)
+        btn_delete.clicked.connect(on_delete)
+        btn_close.clicked.connect(dlg.reject)
+
+        populate()  # now safe: btn_delete/btn_edit_qty exist, update_count() can reach them
+        dlg.exec_()
+
+    def _delete_devices_bulk(self, asset_tags):
+        """Delete a list of devices by asset tag. Returns (deleted, failed) lists.
+
+        `failed` is a list of (asset_tag, error_message) tuples.
+        """
+        deleted, failed = [], []
+        for asset_tag in asset_tags:
+            try:
+                rowcount = DB.execute("DELETE FROM devices WHERE asset_tag = %s", (asset_tag,))
+                if rowcount:
+                    DB.execute("""
+                        INSERT INTO audit_logs (action, module, asset_tag, performed_by, details)
+                        VALUES ('DELETE_DEVICE','Admin Panel',%s,%s,'Device deleted via admin panel (bulk action).')
+                    """, (asset_tag, PERFORMED_BY))
+                    deleted.append(asset_tag)
+                else:
+                    failed.append((asset_tag, "Not found."))
+            except Exception as e:
+                DB.rollback()
+                failed.append((asset_tag, str(e)))
+        return deleted, failed
 
     # STATUS / MESSAGE HELPERS
 
